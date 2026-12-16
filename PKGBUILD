@@ -1,0 +1,838 @@
+# Maintainer: Giancarlo Razzolini <grazzolini@archlinux.org>
+# Maintainer: Frederik Schwan <freswa at archlinux dot org>
+# Contributor:  Bartłomiej Piotrowski <bpiotrowski@archlinux.org>
+# Contributor: Allan McRae <allan@archlinux.org>
+# Contributor: Daniel Kozak <kozzi11@gmail.com>
+
+# toolchain build order: linux-api-headers->glibc->binutils->gcc->glibc->binutils->gcc
+# NOTE: libtool requires rebuilt with each new gcc version
+
+# ALARM: Kevin Mihelich <kevin@archlinuxarm.org>
+#  - removed ada packages
+#  - removed gnat (ada stuff) from gcc packaging
+#  - disabled make check, too much stress, kills plugs :(
+#  - specifid build host, disabled distcc
+#  - replaced bugurl with our GitHub issue page
+
+noautobuild=1
+
+pkgname=(
+  gcc
+  gcc-d
+  gcc-fortran
+  gcc-gcobol
+  gcc-go
+  gcc-libs
+  gcc-m2
+  gcc-objc
+  gcc-rust
+  libasan
+  libatomic
+  libgcc
+  libgccjit
+  libgcobol
+  libgfortran
+  libgm2
+  libgo
+  libgomp
+  libgphobos
+  libhwasan
+  libitm
+  liblsan
+  libobjc
+  libquadmath
+  libstdc++
+  libtsan
+  libubsan
+  lto-dump
+)
+pkgver=16.2.1+r23+gd564253eb6c8
+_commit=d564253eb6c859e266d3cae18e82fb4db9a88316
+pkgrel=1
+pkgdesc='The GNU Compiler Collection'
+arch=(aarch64)
+license=(
+  'GPL-3.0-or-later WITH GCC-exception-3.1'
+  GFDL-1.3-or-later
+)
+url='https://gcc.gnu.org'
+makedepends=(
+  binutils
+  doxygen
+  gcc-d
+  git
+  libisl
+  libmpc
+  libxml2
+  python
+  rust
+  zstd
+)
+checkdepends=(
+  dejagnu
+  expect
+  inetutils
+  python-pytest
+  tcl
+)
+options=(
+  !emptydirs
+  !lto
+  !distcc
+)
+_libdir=usr/lib/gcc/$CHOST/${pkgver%%.*}
+source=(
+  git+https://forge.sourceware.org/gcc/gcc#commit=$_commit
+  c89
+  c99
+  gcc-ada-repro.patch
+  tune_branch_prediction_cost.patch
+)
+sha256sums=('c4def1816bc86f2bb981deb958a572ca63eb0ef784418f0414f1071a4efee44d'
+            '7b09ec947f90b98315397af675369a1e3dfc527fa70013062e6e85c4be0275ab'
+            '44ea973558842f3f4bd666bdaf6e810fd7b7c7bd36b5cc4c69f93d2cd0124fc7'
+            '1773f5137f08ac1f48f0f7297e324d5d868d55201c03068670ee4602babdef2f'
+            '838e14d4ef76079107a5373316598025915eaf747a10522ec9f8842125ca9a8e')
+pkgver() {
+  cd gcc
+  echo "$(cat gcc/BASE-VER)+$(git describe --abbrev=12 --tags | sed 's/[^-]*-[^-]*-//;s/[^-]*-/r&/;s/-/+/g;s/_/./')"
+}
+
+prepare() {
+  [[ ! -d gcc ]] && ln -s gcc-${pkgver/+/-} gcc
+  cd gcc
+
+  # Arch Linux installs x86_64 libraries /lib
+  sed -i '/m64=/s/lib64/lib/' gcc/config/i386/t-linux64
+
+  # Arch Linux ARM installs aarch64 libraries /lib
+  sed -i '/lp64=/s/lib64/lib/' gcc/config/aarch64/t-aarch64-linux
+
+  # Reproducible gcc-ada
+  patch -Np0 < "$srcdir"/gcc-ada-repro.patch
+
+  # ALARM: Specify build host types, triplet patch
+  [[ $CARCH == "armv7h" ]] && CONFIGFLAG="--host=armv7l-unknown-linux-gnueabihf --build=armv7l-unknown-linux-gnueabihf --with-arch=armv7-a --with-float=hard --with-fpu=neon" && MAKEFLAGS="-j4"
+  [[ $CARCH == "aarch64" ]] && CONFIGFLAG="--host=aarch64-unknown-linux-gnu --build=aarch64-unknown-linux-gnu --with-arch=armv8-a"
+
+  # tune branch prediction cost
+  patch -Np1 < ../tune_branch_prediction_cost.patch
+
+  mkdir -p "$srcdir"/gcc-build
+  mkdir -p "$srcdir"/libgccjit-build
+}
+
+build() {
+  local _confflags=(
+      --prefix=/usr
+      --libdir=/usr/lib
+      --libexecdir=/usr/lib
+      --mandir=/usr/share/man
+      --infodir=/usr/share/info
+      --with-bugurl=https://github.com/archlinuxarm/PKGBUILDs/issues
+      --with-gcc-major-version-only
+      --with-linker-hash-style=gnu
+      --with-system-zlib
+      --enable-checking=release
+      --enable-clocale=gnu
+      --enable-default-pie
+      --enable-default-ssp
+      --enable-gnu-indirect-function
+      --enable-gnu-unique-object
+      --enable-libstdcxx-backtrace
+      --enable-linker-build-id
+      --enable-lto
+      --enable-plugin
+      --enable-shared
+      --enable-threads=posix
+      --disable-fixincludes
+      --disable-libssp
+      --disable-libstdcxx-pch
+      --disable-multilib
+      --disable-werror
+      $CONFIGFLAG
+  )
+
+  cd gcc-build
+
+  # Credits @allanmcrae
+  # https://github.com/allanmcrae/toolchain/blob/f18604d70c5933c31b51a320978711e4e6791cf1/gcc/PKGBUILD
+  # TODO: properly deal with the build issues resulting from this
+  CFLAGS=${CFLAGS/-Werror=format-security/}
+  CXXFLAGS=${CXXFLAGS/-Werror=format-security/}
+
+  ../gcc/configure \
+    --enable-languages=c,c++,d,fortran,go,lto,m2,objc,obj-c++,rust,cobol \
+    --enable-bootstrap \
+    "${_confflags[@]:?_confflags unset}"
+
+  # see https://bugs.archlinux.org/task/71777 for rationale re *FLAGS handling
+  make -O STAGE1_CFLAGS="-O2" \
+          BOOT_CFLAGS="$CFLAGS" \
+          BOOT_LDFLAGS="$LDFLAGS" \
+          LDFLAGS_FOR_TARGET="$LDFLAGS" \
+          bootstrap
+
+  # make documentation
+  make -O -C $CHOST/libstdc++-v3/doc doc-man-doxygen
+
+  # Build libgccjit separately, to avoid building all compilers with --enable-host-shared
+  # which brings a performance penalty
+  cd "$srcdir"/libgccjit-build
+
+  ../gcc/configure \
+    --enable-languages=jit \
+    --disable-bootstrap \
+    --enable-host-shared \
+    "${_confflags[@]:?_confflags unset}"
+
+  make -O all-gcc
+
+  cp -a gcc/libgccjit.so* ../gcc-build/gcc/
+}
+
+check() {
+  cd gcc-build
+
+  # disable libphobos test to avoid segfaults
+  sed -i '/maybe-check-target-libphobos \\/d' Makefile
+
+  # do not abort on error as some are "expected"
+  make -O -k check || true
+  "$srcdir"/gcc/contrib/test_summary
+}
+
+_pick() {
+  local p="$1" f d; shift
+  for f; do
+    d="$srcdir/$p/${f#$pkgdir/}"
+    mkdir -vp "$(dirname "$d")"
+    mv -v "$f" "$d"
+    rmdir -vp --ignore-fail-on-non-empty "$(dirname "$f")"
+  done
+}
+
+_install_runtime_library_exception() {
+  # Install Runtime Library Exception
+  install -Dm644 "$srcdir"/gcc/COPYING.RUNTIME \
+    "$pkgdir"/usr/share/licenses/$pkgname/RUNTIME.LIBRARY.EXCEPTION
+}
+
+package_gcc() {
+  pkgdesc="The GNU Compiler Collection - C and C++ frontends"
+  depends=(
+    "libasan=$pkgver-$pkgrel"
+    "libgcc=$pkgver-$pkgrel"
+    "libhwasan=$pkgver-$pkgrel"
+    "liblsan=$pkgver-$pkgrel"
+    "libstdc++=$pkgver-$pkgrel"
+    "libtsan=$pkgver-$pkgrel"
+    "libubsan=$pkgver-$pkgrel"
+    'binutils>=2.28'
+    'glibc>=2.27'
+    gmp
+    libisl.so
+    libmpc
+    mpfr
+    zlib
+    zstd
+  )
+  options=(
+    !emptydirs
+    staticlibs
+  )
+
+  cd gcc-build
+  make DESTDIR="$pkgdir" install
+  make -C gcc DESTDIR="$pkgdir" jit.install-common jit.install-info
+
+  (
+    cd "$pkgdir"
+
+    # prepare internal *.so symlinks to ensure shared linking for those shared libs
+    # where we ALSO ship a matching static lib in the internal _libdir
+    for _so in libatomic.so libstdc++.so libgdruntime.so libgphobos.so; do
+      ln -srv usr/lib/$_so $_libdir/$_so
+    done
+
+    _pick gcc-d usr/bin/{gdc,$CHOST-gdc}
+    _pick gcc-d $_libdir/d21
+    _pick gcc-d $_libdir/include/d/
+    _pick gcc-d usr/lib/libg{druntime,phobos}.a
+    _pick gcc-d usr/lib/libgphobos.spec
+    _pick gcc-d usr/share/info/gdc.info
+    _pick gcc-d usr/share/man/man1/gdc.1
+
+    _pick gcc-d $_libdir/libg{druntime,phobos}.so
+    _pick gcc-fortran usr/bin/{gfortran,$CHOST-gfortran}
+    _pick gcc-fortran $_libdir/finclude/
+    _pick gcc-fortran $_libdir/libcaf_{shmem,single}.a
+    _pick gcc-fortran $_libdir/f951
+    _pick gcc-fortran $_libdir/include/ISO_Fortran_binding.h
+    _pick gcc-fortran usr/lib/libgfortran.spec
+    _pick gcc-fortran usr/share/info/gfortran.info
+    _pick gcc-fortran usr/share/man/man1/gfortran.1
+
+    _pick gcc-gcobol usr/bin/{gcobc,gcobol,$CHOST-{gcobc,gcobol}}
+    [[ $CARCH != "armv7h" ]] && _pick gcc-gcobol $_libdir/cobol/
+    _pick gcc-gcobol $_libdir/cobol1
+    [[ $CARCH != "armv7h" ]] && _pick gcc-gcobol usr/lib/libgcobol.spec
+    _pick gcc-gcobol usr/share/man/man1/gcobol.1
+    _pick gcc-gcobol usr/share/man/man3/gcobol-io.3
+
+    _pick gcc-go usr/bin/{gccgo,go,gofmt,$CHOST-gccgo}
+    _pick gcc-go $_libdir/{buildid,cgo,go1,test2json,vet}
+    _pick gcc-go usr/lib/go/
+    _pick gcc-go usr/lib/lib{go,gobegin,golibbegin}.a
+    _pick gcc-go usr/share/info/gccgo.info
+    _pick gcc-go usr/share/man/man1/{gccgo,go,gofmt}.1
+
+    _pick gcc-m2 usr/bin/{gm2,$CHOST-gm2}
+    _pick gcc-m2 $_libdir/cc1gm2
+    _pick gcc-m2 usr/share/info/m2.info
+    _pick gcc-m2 usr/share/man/man1/gm2.1
+
+    _pick gcc-objc $_libdir/include/objc/
+    _pick gcc-objc $_libdir/cc1obj*
+
+    _pick gcc-rust usr/bin/{gccrs,$CHOST-gccrs}
+    _pick gcc-rust $_libdir/crab1
+
+    _pick libasan usr/lib/libasan.{a,so*}
+
+    _pick libatomic usr/lib/libatomic.so*
+    _pick libatomic $_libdir/libatomic.so
+
+    _pick libgcc usr/lib/libgcc_s.so.*
+
+    _pick libgccjit usr/include/libgccjit*
+    _pick libgccjit usr/lib/libgccjit.so*
+
+    _pick libgccjit usr/share/info/libgccjit.info
+
+    [[ $CARCH != "armv7h" ]] && _pick libgcobol usr/lib/libgcobol.{a,so*}
+
+    _pick libgfortran usr/lib/libgfortran.{a,so*}
+
+    _pick libgm2 $_libdir/m2/
+    _pick libgm2 usr/lib/libm2{cor,iso,log,min,pim}.{a,so*}
+
+    _pick libgo usr/lib/libgo.so*
+
+    _pick libgomp usr/lib/libgomp.{a,so*}
+    _pick libgomp usr/share/info/libgomp.info
+
+    _pick libgphobos usr/lib/libgdruntime.so*
+    _pick libgphobos usr/lib/libgphobos.so*
+
+    [[ $CARCH != "armv7h" ]] && _pick libhwasan usr/lib/libhwasan.{a,so*}
+
+    _pick libitm usr/lib/libitm.{a,so*}
+    _pick libitm usr/share/info/libitm.info
+
+    [[ $CARCH != "armv7h" ]] && _pick liblsan usr/lib/liblsan.{a,so*}
+
+    _pick libobjc usr/lib/libobjc.{a,so*}
+
+    _pick libstdc++ usr/lib/libstdc++.so*
+    _pick libstdc++ usr/share/locale/{de,fr}/LC_MESSAGES/libstdc++.mo
+
+    [[ $CARCH != "armv7h" ]] && _pick libtsan usr/lib/libtsan.{a,so*}
+
+    _pick libubsan usr/lib/libubsan.{a,so*}
+
+    _pick lto-dump usr/bin/lto-dump
+    _pick lto-dump usr/share/man/man1/lto-dump.1
+
+    # move specific files into the internal "_libdir"
+    mv -v "$pkgdir"/usr/lib/libgcc_s{,_asneeded}.so "$pkgdir"/$_libdir/
+    mv -v "$pkgdir"/usr/lib/libatomic* "$pkgdir"/$_libdir/
+    mv -v "$pkgdir"/usr/lib/*_preinit.o "$pkgdir"/$_libdir/
+    mv -v "$pkgdir"/usr/lib/*.spec "$pkgdir"/$_libdir/
+    mv -v "$pkgdir"/usr/lib/libstdc++{,exp,fs}.a "$pkgdir"/$_libdir/
+    mv -v "$pkgdir"/usr/lib/libsupc++.a "$pkgdir"/$_libdir/
+  )
+
+  install -d "$pkgdir"/usr/share/gdb/auto-load/usr/lib
+  mv ../libstdc++/usr/lib/libstdc++.so.6.*-gdb.py \
+    "$pkgdir"/usr/share/gdb/auto-load/usr/lib/
+
+  install -dm755 "$pkgdir"/usr/lib/bfd-plugins/
+  ln -s /$_libdir/liblto_plugin.so \
+    "$pkgdir"/usr/lib/bfd-plugins/
+
+  # many packages expect this symlink
+  ln -s gcc "$pkgdir"/usr/bin/cc
+
+  # create cc-rs compatible symlinks
+  # https://github.com/rust-lang/cc-rs/blob/1.0.73/src/lib.rs#L2578-L2581
+  for binary in {c++,g++,gcc,gcc-ar,gcc-nm,gcc-ranlib}; do
+    if [[ $CARCH == "aarch64" ]]; then
+      ln -s /usr/bin/"$binary" "$pkgdir"/usr/bin/aarch64-linux-gnu-"$binary"
+    else
+      ln -s /usr/bin/"$binary" "$pkgdir"/usr/bin/arm-linux-gnueabihf-"$binary"
+    fi
+  done
+
+  # POSIX conformance launcher scripts for c89 and c99
+  install -Dm755 "$srcdir"/c89 "$pkgdir"/usr/bin/c89
+  install -Dm755 "$srcdir"/c99 "$pkgdir"/usr/bin/c99
+
+  # install the libstdc++ man pages
+  make -C $CHOST/libstdc++-v3/doc DESTDIR="$pkgdir" doc-install-man
+
+  # byte-compile python libraries
+  python -m compileall "$pkgdir"/usr/share/gcc-${pkgver%%.*}/
+  python -O -m compileall "$pkgdir"/usr/share/gcc-${pkgver%%.*}/
+
+  _install_runtime_library_exception
+}
+
+package_gcc-d() {
+  pkgdesc="D frontend for GCC"
+  depends=(
+    "gcc=$pkgver-$pkgrel"
+    'glibc>=2.27'
+    gmp
+    libgphobos
+    libisl.so
+    libmpc
+    mpfr
+    zlib
+    zstd
+  )
+  provides=(
+    gdc
+  )
+  replaces=(
+    gdc
+  )
+  options=(
+    !emptydirs
+    staticlibs
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  mv -v "$pkgdir"/usr/lib/libg{druntime,phobos}.a "$pkgdir"/$_libdir/
+  mv -v "$pkgdir"/usr/lib/libgphobos.spec "$pkgdir"/$_libdir/
+  _install_runtime_library_exception
+}
+
+package_gcc-fortran() {
+  pkgdesc='Fortran front-end for GCC'
+  depends=(
+    "gcc=$pkgver-$pkgrel"
+    'glibc>=2.27'
+    gmp
+    libgfortran
+    libisl.so
+    libmpc
+    mpfr
+    zlib
+    zstd
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  ln -s gfortran "$pkgdir"/usr/bin/f95
+  mv -v "$pkgdir"/usr/lib/libgfortran.spec "$pkgdir"/$_libdir/
+  _install_runtime_library_exception
+}
+
+package_gcc-gcobol() {
+  pkgdesc="Cobol frontend for GCC"
+  depends=(
+    "gcc=$pkgver-$pkgrel"
+    'glibc>=2.27'
+    gmp
+    libgcobol
+    libisl.so
+    libmpc
+    mpfr
+    zlib
+    zstd
+  )
+
+  if [[ $CARCH != "armv7h" ]]; then
+    mv -v $pkgname/* "$pkgdir"
+    mv -v "$pkgdir"/usr/lib/libgcobol.spec "$pkgdir"/$_libdir/
+  fi
+  _install_runtime_library_exception
+}
+
+package_gcc-go() {
+  pkgdesc='Go front-end for GCC'
+  depends=(
+    "gcc=$pkgver-$pkgrel"
+    'glibc>=2.27'
+    gmp
+    libgo
+    libisl.so
+    libmpc
+    mpfr
+    zlib
+    zstd
+  )
+  provides=(
+    "go=1.17"
+  )
+  conflicts=(
+    go
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_gcc-libs() {
+  pkgdesc='Runtime libraries shipped by GCC'
+  depends=(
+    'glibc>=2.27'
+    libasan
+    libatomic
+    libgcc
+    libgfortran
+    libgomp
+    libhwasan
+    liblsan
+    libobjc
+    libquadmath
+    libstdc++
+    libtsan
+    libubsan
+  )
+}
+
+package_gcc-m2() {
+  pkgdesc='Modula-2 frontend for GCC'
+  depends=(
+    "gcc=$pkgver-$pkgrel"
+    'glibc>=2.27'
+    gmp
+    libgm2
+    libisl.so
+    libmpc
+    mpfr
+    zlib
+    zstd
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_gcc-objc() {
+  pkgdesc='Objective-C front-end for GCC'
+  depends=(
+    "gcc=$pkgver-$pkgrel"
+    'glibc>=2.27'
+    gmp
+    libisl.so
+    libmpc
+    libobjc
+    mpfr
+    zlib
+    zstd
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_gcc-rust() {
+  pkgdesc="Rust frontend for GCC"
+  depends=(
+    "gcc=$pkgver-$pkgrel"
+    'glibc>=2.27'
+    gmp
+    libisl.so
+    libmpc
+    mpfr
+    zlib
+    zstd
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_libasan() {
+  pkgdesc='Address Sanitizer runtime library shipped by GCC'
+  depends=(
+    'glibc>=2.27'
+    libgcc
+    libstdc++
+  )
+  provides=(
+    libasan.so
+  )
+
+ mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_libatomic() {
+  pkgdesc='GNU Atomic library shipped by GCC'
+  depends=(
+    'glibc>=2.27'
+  )
+  provides=(
+    libatomic.so
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_libgcc() {
+  pkgdesc='Low-level runtime library shipped by GCC'
+  depends=(
+    'glibc>=2.27'
+  )
+  provides=(
+    libgcc_s.so
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_libgccjit() {
+  pkgdesc="Just-In-Time Compilation with GCC backend"
+  depends=(
+    "gcc=$pkgver-$pkgrel"
+    'glibc>=2.27'
+    gmp
+    libisl.so
+    libmpc
+    mpfr
+    zlib
+    zstd
+  )
+  provides=(
+    libgccjit.so
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_libgcobol() {
+  pkgdesc='Cobol runtime libraries shipped by GCC'
+  depends=(
+    'glibc>=2.27'
+    libgcc
+    libstdc++
+    libxml2
+  )
+  provides=(
+    libgcobol.so
+  )
+
+  [[ $CARCH != "armv7h" ]] && mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_libgfortran() {
+  pkgdesc='Runtime libraries shipped by GCC'
+  depends=(
+    'glibc>=2.27'
+    libgcc
+  )
+  provides=(
+    libgfortran.so
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_libgm2() {
+  pkgdesc='Modula-2 runtime libraries shipped by GCC'
+  depends=(
+    'glibc>=2.27'
+  )
+  provides=(
+    libm2cor.so
+    libm2iso.so
+    libm2log.so
+    libm2min.so
+    libm2pim.so
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_libgo() {
+  pkgdesc='Go runtime libraries shipped by GCC'
+  depends=(
+    'glibc>=2.27'
+    libgcc
+  )
+  provides=(
+    libgo.so
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_libgomp() {
+  pkgdesc='OpenMP library shipped by GCC'
+  depends=(
+    'glibc>=2.27'
+  )
+  provides=(
+    libgomp.so
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_libgphobos() {
+  pkgdesc='D runtime libraries shipped by GCC'
+  depends=(
+    'glibc>=2.27'
+    libgcc
+  )
+  provides=(
+    libgdruntime.so
+    libgphobos.so
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_libhwasan() {
+  pkgdesc='Hardware-assisted Address Sanitizer runtime library shipped by GCC'
+  depends=(
+    'glibc>=2.27'
+    libgcc
+    libstdc++
+  )
+  provides=(
+    libhwasan.so
+  )
+
+  [[ $CARCH != "armv7h" ]] && mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_libitm() {
+  pkgdesc='GNU Transactional Memory library shipped by GCC'
+  depends=(
+    'glibc>=2.27'
+    libgcc
+  )
+  provides=(
+    libitm.so
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_liblsan() {
+  pkgdesc='Leak Sanitizer runtime library shipped by GCC'
+  depends=(
+    'glibc>=2.27'
+    libgcc
+    libstdc++
+  )
+  provides=(
+    liblsan.so
+  )
+
+  [[ $CARCH != "armv7h" ]] && mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_libobjc() {
+  pkgdesc='Ojective-C runtime libraries shipped by GCC'
+  depends=(
+    'glibc>=2.27'
+    libgcc
+  )
+  provides=(
+    libobjc.so
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_libquadmath() {
+  pkgdesc='GCC __float128 library'
+  depends=(
+    'glibc>=2.27'
+    libgcc
+  )
+  provides=(
+    libquadmath.so
+  )
+
+  _install_runtime_library_exception
+}
+
+package_libstdc++ () {
+  pkgdesc='C++ runtime libraries shipped by GCC'
+  depends=(
+    'glibc>=2.27'
+    libgcc
+  )
+  provides=(
+    libstdc++.so
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_libtsan() {
+  pkgdesc='Thread Sanitizer runtime library shipped by GCC'
+  depends=(
+    'glibc>=2.27'
+    libgcc
+    libstdc++
+  )
+  provides=(
+    libtsan.so
+  )
+
+  [[ $CARCH != "armv7h" ]] && mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_libubsan() {
+  pkgdesc='Undefined Behavior Sanitizer runtime library shipped by GCC'
+  depends=(
+    'glibc>=2.27'
+    libgcc
+    libstdc++
+  )
+  provides=(
+    libubsan.so
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
+
+package_lto-dump() {
+  pkgdesc="Dump link time optimization object files"
+  depends=(
+    "gcc=$pkgver-$pkgrel"
+    'glibc>=2.27'
+    gmp
+    libisl.so
+    libmpc
+    mpfr
+    zlib
+    zstd
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  _install_runtime_library_exception
+}
